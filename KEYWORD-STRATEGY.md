@@ -35,7 +35,7 @@
 | Keyword Phrase | Peak Period | Focus Point |
 |----------------|-------------|-------------|
 | `bumper lottery live 2pm` | Draw Days (Seasonal) | Bumper draws start at **2:00 PM IST** (1 hour earlier than weekly) |
-| `thiruvonam bumper 2026 result` | August – September | ₹25 Crore jackpot live results |
+| `thiruvonam bumper 2026 result` | August – September | ₹30 Crore jackpot live results |
 | `xmas new year bumper result` | December – January | ₹20 Crore jackpot draw |
 | `vishu bumper result today` | April – May | ₹12 Crore spring jackpot |
 | `pooja bumper result` | October – November | Festive jackpot draw |

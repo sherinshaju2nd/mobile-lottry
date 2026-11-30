@@ -54,8 +54,9 @@ import {
   DrawResult,
   formatTicketSearchInput,
   hasAnyDrawResult,
-  supabase,
 } from "../api/lotteryApi";
+import { useLiveDrawChannel } from "../utils/useLiveDrawChannel";
+import { useThrottledCallback } from "../utils/useThrottledCallback";
 import {
   triggerLightHaptic,
   triggerSuccessHaptic,
@@ -150,27 +151,16 @@ export default function SearchScreen({ navigation }: any) {
     }
   };
 
+  // Shared, cached draw list (fetchAllDraws resolves to [] on failure: keep what we show then).
+  const loadDraws = async () => {
+    const draws = await fetchAllDraws();
+    setAllDraws((prev) => (draws.length > 0 ? draws : prev));
+  };
+
   useEffect(() => {
-    const loadDraws = () => {
-      fetchAllDraws()
-        .then(setAllDraws)
-        .catch(() => setAllDraws([]));
-    };
     loadDraws();
     getRecentSearches().then(setRecentSearches);
     checkClipboard();
-
-    const channelName = `realtime-mobile-search-${Date.now()}`;
-    const channel = supabase
-      .channel(channelName)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "draw_results" },
-        () => {
-          loadDraws();
-        }
-      )
-      .subscribe();
 
     const handleAppStateChange = (nextAppState: AppStateStatus) => {
       if (nextAppState === "active") {
@@ -181,10 +171,22 @@ export default function SearchScreen({ navigation }: any) {
     const appStateSub = AppState.addEventListener("change", handleAppStateChange);
 
     return () => {
-      supabase.removeChannel(channel);
       appStateSub.remove();
     };
   }, []);
+
+  // No realtime socket here (the connection quota is kept for live-result screens): during the
+  // live window, while focused, the draw list is re-read every ~45-60 s.
+  const loadDrawsThrottled = useThrottledCallback(() => {
+    loadDraws();
+  }, 10_000);
+  useLiveDrawChannel({
+    purpose: "search",
+    tables: ["draw_results"],
+    pollOnly: true,
+    onChange: loadDrawsThrottled,
+    onResync: loadDrawsThrottled,
+  });
 
   const handleBarcodeScanned = (scannedValue: string) => {
     setIsScannerOpen(false);

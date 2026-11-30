@@ -46,15 +46,14 @@ import {
   fetchDrawByDate,
   fetchAllDraws,
   DrawResult,
-  supabase,
   checkIsDatePostponed,
   PostponedDraw,
   findTopPrizePartialHint,
   getSearchFeedbackMessage,
   hasAnyDrawResult,
-  WinnerInfo,
-  PrizeBreakdown,
+  getDrawFromRealtimeChange,
 } from "../api/lotteryApi";
+import { useLiveDrawChannel } from "../utils/useLiveDrawChannel";
 import BarcodeScannerModal from "../components/BarcodeScannerModal";
 import BarcodeResultModal from "../components/BarcodeResultModal";
 import ConfettiCelebration from "../components/ConfettiCelebration";
@@ -181,87 +180,31 @@ export default function DrawBreakdownScreen({ route, navigation }: any) {
     handleVerifyTicket(extractedTicket);
   };
 
+  // Set by the load effect below so the realtime hook can reload this draw.
+  const reloadDrawRef = useRef<() => void>(() => {});
+
   useEffect(() => {
+    let isActive = true;
     async function loadData() {
       try {
         const [result, postp] = await Promise.all([
           fetchDrawByDate(codeUpper, date),
           checkIsDatePostponed(date, codeUpper),
         ]);
+        if (!isActive) return;
         if (result) setDrawResult(result);
         setPostponement(postp);
-      } catch {
+      } catch (err: unknown) {
         // Keep current state on transient failure
+        console.warn("[DrawBreakdown] loadData failed, keeping current result:", err instanceof Error ? err.message : String(err));
       } finally {
-        setIsLoading(false);
+        if (isActive) setIsLoading(false);
       }
     }
     loadData();
-
-    const channelName = `realtime-details-${codeUpper}-${date}-${Date.now()}`;
-    const channel = supabase
-      .channel(channelName)
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "draw_results",
-        },
-        (payload) => {
-          const newRow = payload.new as any;
-          if (
-            newRow &&
-            newRow.draw_date === date &&
-            (!newRow.lottery_code ||
-              newRow.lottery_code.toUpperCase() === codeUpper)
-          ) {
-            // Immediate UI hydration from socket payload
-            try {
-              let firstObj: WinnerInfo = {};
-              let prizesObj: PrizeBreakdown = {};
-              firstObj =
-                typeof newRow.first_prize === "string"
-                  ? JSON.parse(newRow.first_prize)
-                  : newRow.first_prize || {};
-              prizesObj =
-                typeof newRow.prizes === "string"
-                  ? JSON.parse(newRow.prizes)
-                  : newRow.prizes || {};
-
-              const liveDraw: DrawResult = {
-                id: newRow.id,
-                draw_date: newRow.draw_date,
-                draw_name: newRow.draw_name,
-                draw_code: newRow.draw_code,
-                lottery_code: newRow.lottery_code,
-                first: firstObj,
-                prizes: prizesObj,
-                created_at: newRow.created_at,
-              };
-              if (hasAnyDrawResult(liveDraw)) {
-                setDrawResult(liveDraw);
-              }
-            } catch {}
-          }
-        },
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "postponed_draws",
-        },
-        () => {
-          loadData();
-        },
-      )
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          console.log(`[Mobile Socket] Subscribed to ${codeUpper} (${date})`);
-        }
-      });
+    reloadDrawRef.current = () => {
+      loadData();
+    };
 
     const handleAppStateChange = (nextAppState: AppStateStatus) => {
       if (nextAppState === "active") {
@@ -271,10 +214,37 @@ export default function DrawBreakdownScreen({ route, navigation }: any) {
     const appStateSub = AppState.addEventListener("change", handleAppStateChange);
 
     return () => {
-      supabase.removeChannel(channel);
+      isActive = false;
+      reloadDrawRef.current = () => {};
       appStateSub.remove();
     };
   }, [codeUpper, date]);
+
+  // Live updates are only needed while viewing today's draw (and only inside the live window).
+  useLiveDrawChannel({
+    purpose: `details-${codeUpper}`,
+    tables: ["draw_results", "postponed_draws"],
+    enabled: date === todayISTDate,
+    isBumperDay: isBumper,
+    onResync: () => reloadDrawRef.current(),
+    onChange: (change) => {
+      if (change.table === "postponed_draws") {
+        reloadDrawRef.current();
+        return;
+      }
+      // getDrawFromRealtimeChange returns null for DELETE / incomplete payloads.
+      const liveDraw = getDrawFromRealtimeChange(change);
+      if (
+        liveDraw &&
+        liveDraw.draw_date === date &&
+        liveDraw.lottery_code.toUpperCase() === codeUpper &&
+        hasAnyDrawResult(liveDraw)
+      ) {
+        // Immediate UI hydration from socket payload
+        setDrawResult(liveDraw);
+      }
+    },
+  });
 
   // Auto-highlight: when draw data loads and a highlight ticket was passed in route params
   useEffect(() => {

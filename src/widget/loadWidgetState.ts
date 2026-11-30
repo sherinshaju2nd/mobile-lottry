@@ -2,6 +2,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   checkIsDatePostponed,
   fetchBumperLotteries,
+  DRAW_RESULT_COLUMNS,
   parseDrawResultRow,
   supabase,
 } from "../api/lotteryApi";
@@ -20,7 +21,7 @@ const RECENT_DRAWS_LIMIT = 4;
 const fetchRecentDraws = async () => {
   const { data, error } = await supabase
     .from("draw_results")
-    .select("*")
+    .select(DRAW_RESULT_COLUMNS)
     .order("draw_date", { ascending: false })
     .limit(RECENT_DRAWS_LIMIT);
   if (error) throw new Error(error.message);

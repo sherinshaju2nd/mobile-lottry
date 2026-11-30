@@ -78,7 +78,7 @@ export default function NotificationSettingsModal({
     }
 
     // Synchronize draw schedules and notifications immediately
-    syncAllDrawNotifications().catch(() => {});
+    syncAllDrawNotifications({ force: true }).catch((err: unknown) => console.warn("[notifications] Sync after settings change failed:", err instanceof Error ? err.message : String(err)));
   };
 
   return (

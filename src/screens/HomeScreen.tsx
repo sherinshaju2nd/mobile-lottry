@@ -90,13 +90,13 @@ import {
 } from "../constants/lotteries";
 import { SUPPORTED_LANGUAGES, isIndic } from "../constants/translations";
 import {
-  fetchAllDraws,
+  fetchAllDrawsOrThrow,
   fetchLotteries,
   fetchBumperLotteries,
   DrawResult,
   SearchMatch,
   searchTicketNumber,
-  supabase,
+  getDrawFromRealtimeChange,
   checkIsDatePostponed,
   PostponedDraw,
   hasAnyDrawResult,
@@ -105,6 +105,7 @@ import {
   formatTicketSearchInput,
 } from "../api/lotteryApi";
 import { useFocusEffect } from "@react-navigation/native";
+import { useLiveDrawChannel, type LiveChange } from "../utils/useLiveDrawChannel";
 import { refreshHomeWidget } from "../widget/refreshHomeWidget";
 import PlaySmartHeaderButton from "../components/PlaySmartHeaderButton";
 import BarcodeScannerModal from "../components/BarcodeScannerModal";
@@ -242,7 +243,7 @@ export default function HomeScreen({ navigation }: any) {
       const todayDate = getSafeTodayISTDate();
 
       const [draws, lotteries, bumpers, postponement] = await Promise.all([
-        fetchAllDraws(),
+        fetchAllDrawsOrThrow(),
         fetchLotteries(),
         fetchBumperLotteries(),
         checkIsDatePostponed(todayDate),
@@ -266,9 +267,12 @@ export default function HomeScreen({ navigation }: any) {
       } else {
         setTodayPostponement(postponement);
       }
-      syncAllDrawNotifications().catch(() => {});
-    } catch {
-      if (allDraws.length === 0) setAllDraws([]);
+      syncAllDrawNotifications().catch((err: unknown) =>
+        console.warn("[HomeScreen] Draw notification sync failed:", err instanceof Error ? err.message : String(err)),
+      );
+    } catch (err: unknown) {
+      // Keep showing the draws we already have (offline / transient failure); pull-to-refresh retries.
+      console.warn("[HomeScreen] loadData failed, keeping previous data:", err instanceof Error ? err.message : String(err));
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
@@ -299,133 +303,105 @@ export default function HomeScreen({ navigation }: any) {
     updateCountdown();
     const countdownInterval = setInterval(updateCountdown, 1000);
 
-    // Realtime listener for live cron job updates, admin updates, and draw announcements
-    const channelName = `realtime-mobile-home-${Date.now()}`;
-    const channel = supabase
-      .channel(channelName)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "draw_results" },
-        (payload) => {
-          const newRow = payload.new as any;
-          if (!newRow) return;
-
-          let firstObj: any = {};
-          let prizesObj: any = {};
-          try {
-            firstObj =
-              typeof newRow.first_prize === "string"
-                ? JSON.parse(newRow.first_prize)
-                : newRow.first_prize || {};
-          } catch {
-            firstObj = {};
-          }
-          try {
-            prizesObj =
-              typeof newRow.prizes === "string"
-                ? JSON.parse(newRow.prizes)
-                : newRow.prizes || {};
-          } catch {
-            prizesObj = {};
-          }
-
-          const structuredRow = {
-            id: newRow.id,
-            draw_date: newRow.draw_date,
-            draw_name: newRow.draw_name,
-            draw_code: newRow.draw_code,
-            lottery_code: newRow.lottery_code,
-            first: firstObj,
-            prizes: prizesObj,
-            created_at: newRow.created_at,
-          };
-
-          // Immediately hydrate allDraws in memory (zero network request!)
-          setAllDraws((prev) => upsertDrawInList(prev, structuredRow));
-          refreshHomeWidget();
-
-          const currentToday = getSafeTodayISTDate();
-          if (newRow.draw_date === currentToday) {
-            // Auto-switch to today's tab when results start streaming in
-            setHeroTab(0);
-            setSocketStatus("live_updating");
-            try {
-              triggerLiveChimeHaptic();
-            } catch {}
-            setTimeout(() => setSocketStatus("connected"), 4000);
-
-            // Dispatch instant stage push notification if enabled
-            if (firstObj.ticket && firstObj.ticket !== "N/A") {
-              sendInstantWinnerNotification(
-                newRow.lottery_code,
-                newRow.draw_name,
-                newRow.draw_date,
-                firstObj.ticket,
-                firstObj.location,
-                prizesObj?.amounts?.["1st"]
-              );
-              sendDistrictWinnerNotification(
-                newRow.lottery_code,
-                newRow.draw_name,
-                newRow.draw_date,
-                firstObj.location,
-                firstObj.ticket,
-                prizesObj?.amounts?.["1st"]
-              );
-            }
-            if (hasAnyDrawResult(structuredRow)) {
-              // Rows update tier-by-tier during the draw; announce "full results" only once complete.
-              if (isDrawResultComplete(structuredRow)) {
-                sendFullResultPublishedNotification(
-                  newRow.lottery_code,
-                  newRow.draw_name,
-                  newRow.draw_date
-                );
-              }
-              // Auto-match saved tickets against all prizes & notify on win
-              checkSavedTicketsAndSendWinAlert(structuredRow);
-            }
-          }
-        },
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "postponed_draws" },
-        () => {
-          loadData();
-        },
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "lotteries" },
-        () => {
-          loadData();
-        },
-      )
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          setSocketStatus("connected");
-          console.log("[Mobile Socket] Subscribed to live draw results channel.");
-        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-          setSocketStatus("connecting");
-        }
-      });
-
-    // AppState listener: Instant live data refresh when app returns from background
+    // AppState listener: refresh the countdown when the app returns from background
+    // (the data refresh on foreground is done by useLiveDrawChannel's onResync below).
     const handleAppStateChange = (nextAppState: AppStateStatus) => {
       if (nextAppState === "active") {
         updateCountdown();
-        loadData();
       }
     };
     const appStateSub = AppState.addEventListener("change", handleAppStateChange);
 
     return () => {
-      supabase.removeChannel(channel);
       clearInterval(countdownInterval);
       appStateSub.remove();
     };
   }, []);
+
+  const handleLiveDrawRow = (change: LiveChange) => {
+    const structuredRow = getDrawFromRealtimeChange(change);
+    if (!structuredRow) {
+      // DELETE or incomplete payload: nothing safe to patch, reload instead.
+      loadData();
+      return;
+    }
+    const firstObj = structuredRow.first ?? {};
+    const prizesObj = structuredRow.prizes ?? {};
+
+    // Immediately hydrate allDraws in memory (zero network request!)
+    setAllDraws((prev) => upsertDrawInList(prev, structuredRow));
+    refreshHomeWidget();
+
+    const currentToday = getSafeTodayISTDate();
+    if (structuredRow.draw_date === currentToday) {
+      // Auto-switch to today's tab when results start streaming in
+      setHeroTab(0);
+      setSocketStatus("live_updating");
+      try {
+        triggerLiveChimeHaptic();
+      } catch (err: unknown) {
+        console.warn("[HomeScreen] Live chime haptic failed:", err instanceof Error ? err.message : String(err));
+      }
+      setTimeout(() => setSocketStatus("connected"), 4000);
+
+      // Dispatch instant stage push notification if enabled
+      if (firstObj.ticket && firstObj.ticket !== "N/A") {
+        sendInstantWinnerNotification(
+          structuredRow.lottery_code,
+          structuredRow.draw_name,
+          structuredRow.draw_date,
+          firstObj.ticket,
+          firstObj.location,
+          prizesObj?.amounts?.["1st"]
+        );
+        sendDistrictWinnerNotification(
+          structuredRow.lottery_code,
+          structuredRow.draw_name,
+          structuredRow.draw_date,
+          firstObj.location,
+          firstObj.ticket,
+          prizesObj?.amounts?.["1st"]
+        );
+      }
+      if (hasAnyDrawResult(structuredRow)) {
+        // Rows update tier-by-tier during the draw; announce "full results" only once complete.
+        if (isDrawResultComplete(structuredRow)) {
+          sendFullResultPublishedNotification(
+            structuredRow.lottery_code,
+            structuredRow.draw_name,
+            structuredRow.draw_date
+          );
+        }
+        // Auto-match saved tickets against all prizes & notify on win
+        checkSavedTicketsAndSendWinAlert(structuredRow);
+      }
+    }
+  };
+
+  // Realtime listener for live cron job updates, admin updates, and draw announcements.
+  // Only connected while Home is focused, the app is in the foreground and the draw is live.
+  useLiveDrawChannel({
+    purpose: "home",
+    tables: ["draw_results", "postponed_draws", "lotteries"],
+    isBumperDay: (bumperLotteries ?? []).some((b) => b.draw_date === getSafeTodayISTDate()),
+    resyncOnForeground: true,
+    onResync: () => {
+      loadData();
+    },
+    onChange: (change) => {
+      if (change.table === "draw_results") {
+        handleLiveDrawRow(change);
+      } else {
+        loadData();
+      }
+    },
+    onStatusChange: (status) => {
+      // "live_updating" is reset to "connected" by its own timer above.
+      setSocketStatus((prev) =>
+        status === "connected" ? (prev === "live_updating" ? prev : "connected") : "connecting",
+      );
+    },
+  });
 
   const handleRefresh = () => {
     setIsRefreshing(true);
@@ -2226,12 +2202,11 @@ export default function HomeScreen({ navigation }: any) {
 
           <Text style={styles.seoSubtitle}>Today's Draw, by Lottery Name</Text>
           <Text style={styles.seoText}>
-            Kerala runs a different lottery each day. The win win lottery result
-            today kerala publishes every Monday, Tuesday belongs to kerala
-            lottery result today sthree sakthi, Wednesday to kerala lottery
-            result today karunya plus, and Thursday to kerala lottery result
-            today nirmal. Friday is kerala lottery result today karunya, and
-            Saturday brings kerala lottery result today fifty fifty.
+            Kerala runs a different lottery each day. Monday is Bhagyathara,
+            Tuesday belongs to kerala lottery result today sthree sakthi,
+            Wednesday to Dhanalekshmi, and Thursday to kerala lottery result
+            today karunya plus. Friday is Suvarna Keralam, Saturday brings
+            kerala lottery result today karunya, and Sunday is Samrudhi.
           </Text>
 
           <Text style={styles.seoSubtitle}>Checking Your Ticket</Text>

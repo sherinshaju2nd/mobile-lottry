@@ -71,7 +71,7 @@ export const BUMPER_LOTTERIES: LotteryMeta[] = [
     code: "TH",
     drawTime: "2:00 PM",
     isBumper: true,
-    jackpot: "₹25 Crore",
+    jackpot: "₹30 Crore",
     drawSeason: "September (Onam)",
   },
   {
@@ -146,22 +146,6 @@ export const LOTTERY_NAMES_BY_LANG: Record<string, Record<Language, string>> = {
     ta: "சம்ருத்தி",
     kn: "ಸಮೃದ್ಧಿ",
     te: "సమృద్ధి",
-  },
-  W: {
-    en: "Win-Win",
-    ml: "വിൻ വിൻ",
-    hi: "विन विन",
-    ta: "வின் வின்",
-    kn: "ವಿನ್ ವಿನ್",
-    te: "విన్ విన్",
-  },
-  WIN: {
-    en: "Win-Win",
-    ml: "വിൻ വിൻ",
-    hi: "विन विन",
-    ta: "வின் வின்",
-    kn: "ವಿನ್ ವಿನ್",
-    te: "విన్ విన్",
   },
   AK: {
     en: "Akshaya",

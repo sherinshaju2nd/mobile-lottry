@@ -44,11 +44,11 @@ import {
   fetchLotteries,
   fetchBumperLotteries,
   DrawResult,
-  supabase,
   hasAnyDrawResult,
-  parseDrawResultRow,
+  getDrawFromRealtimeChange,
   upsertDrawInList,
 } from "../api/lotteryApi";
+import { useLiveDrawChannel } from "../utils/useLiveDrawChannel";
 import { refreshHomeWidget } from "../widget/refreshHomeWidget";
 import PlaySmartHeaderButton from "../components/PlaySmartHeaderButton";
 import { useLanguage } from "../context/LanguageContext";
@@ -413,34 +413,34 @@ export default function HomeScreen2({ navigation }: any) {
       setTimeTick(Date.now());
     }, 15000);
 
-    // Supabase realtime subscription for instant live draw updates
-    const channel = supabase
-      .channel("realtime-draws-homescreen2")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "draw_results" },
-        (payload: any) => {
-          // Live draws update the same row many times; patch it in place instead of
-          // refetching the whole table and remounting the list.
-          if (payload.eventType === "DELETE") {
-            loadData({ silent: true });
-            return;
-          }
-          const row = payload.new;
-          if (row?.draw_date && row?.lottery_code) {
-            const draw = parseDrawResultRow(row);
-            setAllDraws((prev) => upsertDrawInList(prev, draw));
-            refreshHomeWidget();
-          }
-        }
-      )
-      .subscribe();
-
     return () => {
       clearInterval(interval);
-      supabase.removeChannel(channel);
     };
   }, [loadData]);
+
+  // Supabase realtime subscription for instant live draw updates (only while focused,
+  // in the foreground and inside the live draw window); catches up after background / gaps.
+  useLiveDrawChannel({
+    purpose: "home2",
+    tables: ["draw_results"],
+    isBumperDay: (bumperLotteries ?? []).some((b) => b.draw_date === todayISTDate),
+    resyncOnForeground: true,
+    onResync: () => {
+      loadData({ silent: true });
+    },
+    onChange: (change) => {
+      // Live draws update the same row many times; patch it in place instead of
+      // refetching the whole table and remounting the list.
+      const draw = getDrawFromRealtimeChange(change);
+      if (!draw) {
+        // DELETE or incomplete payload
+        loadData({ silent: true });
+        return;
+      }
+      setAllDraws((prev) => upsertDrawInList(prev, draw));
+      refreshHomeWidget();
+    },
+  });
 
   const handleRefresh = () => {
     triggerLightHaptic();

@@ -30,10 +30,11 @@ export const LOTTERY_TIMING_CONFIG: {
     drawMinute: 0,
     switchThresholdHour: 14,
     switchThresholdMinute: 45, // 2:45 PM IST
+    // Live window: results stream 15:00-16:30 IST, plus a 5 min margin on both sides.
     pollingStartHour: 14,
-    pollingStartMinute: 50, // 2:50 PM IST
-    pollingEndHour: 17,
-    pollingEndMinute: 0, // 5:00 PM IST (aligns with database cron_end_time)
+    pollingStartMinute: 55, // 2:55 PM IST
+    pollingEndHour: 16,
+    pollingEndMinute: 35, // 4:35 PM IST
   },
   bumper: {
     drawTimeDisplay: "2:00 PM",
@@ -41,10 +42,11 @@ export const LOTTERY_TIMING_CONFIG: {
     drawMinute: 0,
     switchThresholdHour: 13,
     switchThresholdMinute: 45, // 1:45 PM IST (15 minutes before 2:00 PM draw)
+    // Live window: results stream 14:00-16:30 IST, plus a 5 min margin on both sides.
     pollingStartHour: 13,
-    pollingStartMinute: 45, // 1:45 PM IST
-    pollingEndHour: 17,
-    pollingEndMinute: 0, // 5:00 PM IST (aligns with database cron_bumper_end_time)
+    pollingStartMinute: 55, // 1:55 PM IST
+    pollingEndHour: 16,
+    pollingEndMinute: 35, // 4:35 PM IST
   },
 };
 
@@ -53,43 +55,54 @@ export function getLotteryTiming(isBumper: boolean): TimingSetting {
   return isBumper ? LOTTERY_TIMING_CONFIG.bumper : LOTTERY_TIMING_CONFIG.regular;
 }
 
-/** Get IST current time components */
-export function getISTTime(date: Date = new Date()): {
+export interface ISTTimeParts {
   hours: number;
   minutes: number;
   seconds: number;
   totalMinutes: number;
   totalSeconds: number;
-} {
+}
+
+const IST_OFFSET_MS = 5.5 * 3600 * 1000;
+
+const toTimeParts = (hours: number, minutes: number, seconds: number): ISTTimeParts => ({
+  hours,
+  minutes,
+  seconds,
+  totalMinutes: hours * 60 + minutes,
+  totalSeconds: hours * 3600 + minutes * 60 + seconds,
+});
+
+/** IST clock computed from the UTC epoch, so it is correct whatever the device timezone is. */
+const getISTTimeFromEpoch = (date: Date): ISTTimeParts => {
+  const ist = new Date(date.getTime() + IST_OFFSET_MS);
+  return toTimeParts(ist.getUTCHours(), ist.getUTCMinutes(), ist.getUTCSeconds());
+};
+
+/**
+ * Get IST current time components (hours are always 0-23).
+ * Intl is used first; hourCycle "h23" avoids the "24:05" just-after-midnight output that
+ * hour12: false gives on some engines. Any unusable Intl output (or an engine without Intl
+ * timezone support) falls back to the fixed UTC+05:30 offset, never to device-local time.
+ */
+export const getISTTime = (date: Date = new Date()): ISTTimeParts => {
   try {
     const timeStr = date.toLocaleTimeString("en-GB", {
       timeZone: "Asia/Kolkata",
-      hour12: false,
+      hourCycle: "h23",
     });
-    const [hStr, mStr, sStr] = timeStr.split(":");
-    const hours = parseInt(hStr, 10);
-    const minutes = parseInt(mStr, 10);
-    const seconds = parseInt(sStr || "0", 10);
-    return {
-      hours,
-      minutes,
-      seconds,
-      totalMinutes: hours * 60 + minutes,
-      totalSeconds: hours * 3600 + minutes * 60 + seconds,
-    };
-  } catch {
-    const hours = date.getHours();
-    const minutes = date.getMinutes();
-    const seconds = date.getSeconds();
-    return {
-      hours,
-      minutes,
-      seconds,
-      totalMinutes: hours * 60 + minutes,
-      totalSeconds: hours * 3600 + minutes * 60 + seconds,
-    };
+    const [hours, minutes, seconds = 0] = timeStr.split(":").map((part) => parseInt(part, 10));
+    const isValid =
+      [hours, minutes, seconds].every((n) => Number.isFinite(n)) && hours <= 23 && minutes <= 59;
+    return isValid ? toTimeParts(hours, minutes, seconds) : getISTTimeFromEpoch(date);
+  } catch (err: unknown) {
+    console.warn(
+      "[getISTTime] Intl time formatting failed, using fixed UTC+05:30 offset:",
+      err instanceof Error ? err.message : String(err),
+    );
+    return getISTTimeFromEpoch(date);
   }
-}
+};
 
 /** Check if current time is before the hero tab switch threshold */
 export function getIsBeforeSwitchTime(isBumper: boolean, date: Date = new Date()): boolean {

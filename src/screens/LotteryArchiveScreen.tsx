@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   StyleSheet,
   View,
@@ -39,14 +39,17 @@ import {
   LotteryMeta,
 } from "../constants/lotteries";
 import { isIndic } from "../constants/translations";
-import { fetchLotteryHistory, DrawResult, supabase } from "../api/lotteryApi";
+import { fetchLotteryHistory, DrawResult, supabase, LOTTERY_COLUMNS } from "../api/lotteryApi";
 import { useLanguage } from "../context/LanguageContext";
 import { useDeviceAdaptive } from "../hooks/useDeviceAdaptive";
+import { useLiveDrawChannel } from "../utils/useLiveDrawChannel";
+import { useThrottledCallback } from "../utils/useThrottledCallback";
 import { isLotteryFavorite, toggleFavoriteLottery } from "../utils/favorites";
 import { triggerLightHaptic, triggerSuccessHaptic } from "../utils/haptics";
 
 import {
   getSafeTodayISTDate,
+  getSafeTodayISTDayName,
   formatSafeDateDisplay,
   formatPrizeAmountSafe,
 } from "../utils/formatters";
@@ -105,6 +108,31 @@ export default function LotteryArchiveScreen({ route, navigation }: any) {
     }, 2000);
   };
 
+  // Set by the load effect below; lets the realtime hook trigger a silent reload of this lottery.
+  const silentReloadRef = useRef<() => void>(() => {});
+  const silentReloadThrottled = useThrottledCallback(() => silentReloadRef.current(), 10_000);
+
+  // Only on this lottery's draw day (weekly weekday or confirmed bumper date), while focused,
+  // in the foreground and inside the live draw window; reloads max every 10 s.
+  const todayISTForLive = getSafeTodayISTDate();
+  const isDrawDayToday =
+    lotteryMeta.day === getSafeTodayISTDayName() || lotteryDbMeta?.draw_date === todayISTForLive;
+  useLiveDrawChannel({
+    purpose: `archive-${codeUpper}`,
+    tables: ["draw_results", "lotteries"],
+    enabled: isDrawDayToday,
+    isBumperDay: isBumper,
+    onResync: silentReloadThrottled,
+    onChange: (change) => {
+      if (change.table === "draw_results") {
+        const lotteryCode = change.new?.lottery_code ?? change.old?.lottery_code;
+        // DELETE payloads may carry no lottery_code: reload to be safe.
+        if (lotteryCode && String(lotteryCode).toUpperCase() !== codeUpper) return;
+      }
+      silentReloadThrottled();
+    },
+  });
+
   useEffect(() => {
     let isMounted = true;
     async function loadHistory(isSilent = false) {
@@ -114,7 +142,7 @@ export default function LotteryArchiveScreen({ route, navigation }: any) {
           fetchLotteryHistory(codeUpper),
           supabase
             .from("lotteries")
-            .select("*")
+            .select(LOTTERY_COLUMNS)
             .eq("code", codeUpper)
             .maybeSingle(),
         ]);
@@ -134,32 +162,9 @@ export default function LotteryArchiveScreen({ route, navigation }: any) {
       }
     }
     loadHistory();
-
-    const channelName = `realtime-archive-${codeUpper}-${Date.now()}`;
-    const channel = supabase
-      .channel(channelName)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "draw_results" },
-        (payload) => {
-          const newRow = payload.new as any;
-          if (
-            !newRow ||
-            !newRow.lottery_code ||
-            newRow.lottery_code.toUpperCase() === codeUpper
-          ) {
-            loadHistory(true);
-          }
-        }
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "lotteries" },
-        () => {
-          loadHistory(true);
-        }
-      )
-      .subscribe();
+    silentReloadRef.current = () => {
+      loadHistory(true);
+    };
 
     const handleAppStateChange = (nextAppState: AppStateStatus) => {
       if (nextAppState === "active") {
@@ -170,7 +175,7 @@ export default function LotteryArchiveScreen({ route, navigation }: any) {
 
     return () => {
       isMounted = false;
-      supabase.removeChannel(channel);
+      silentReloadRef.current = () => {};
       appStateSub.remove();
     };
   }, [codeUpper]);

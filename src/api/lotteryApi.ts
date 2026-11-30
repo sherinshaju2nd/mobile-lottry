@@ -4,6 +4,14 @@ import {
   BUMPER_LOTTERIES,
   LotteryMeta,
 } from "../constants/lotteries";
+import {
+  getCached,
+  invalidateCached,
+  invalidateCachedByPrefix,
+  isCachedFresh,
+  updateCached,
+  type InvalidateOptions,
+} from "../utils/memoryCache";
 
 const SUPABASE_URL =
   process.env.EXPO_PUBLIC_SUPABASE_URL ||
@@ -13,6 +21,29 @@ const SUPABASE_KEY =
   "sb_publishable_bF2JcJ0IPvCaVgeybXJKGw_JBtrS7sx";
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+/** Every draw_results column the app reads (same data as select("*"), listed explicitly). */
+export const DRAW_RESULT_COLUMNS =
+  "id, draw_date, draw_name, draw_code, lottery_code, first_prize, prizes, created_at";
+/** Every lotteries column the app reads. */
+export const LOTTERY_COLUMNS =
+  "id, day, name, name_ml, code, draw_time, is_bumper, jackpot, ticket_price, draw_date, draw_season, created_at";
+/** postponed_draws columns the app reads (everything except created_at / updated_at). */
+const POSTPONED_DRAW_COLUMNS =
+  "id, draw_date, lottery_code, status, reason, rescheduled_date, disable_cron";
+
+/**
+ * Short in-memory cache for data that only changes during the live draw window (or on rare
+ * admin edits). Realtime events patch or invalidate it (see applyRealtimeChangeToCaches).
+ */
+const SHARED_DATA_TTL_MS = 60_000;
+const CACHE_KEYS = {
+  allDraws: "draws:all",
+  lotteries: "lotteries:all",
+  bumperLotteries: "lotteries:bumper",
+  lotteriesFromDb: "lotteries:db",
+  postponedDraws: "postponed:all",
+} as const;
 
 const DEFAULT_GEMINI_MODELS = [
   "gemini-3.8-flash",
@@ -137,20 +168,33 @@ export const isDrawResultComplete = (draw: DrawResult | null | undefined): boole
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-/**
- * Fetch all lotteries (weekly + bumper) dynamically from Supabase database with offline cache
- */
-export async function fetchLotteriesFromDb(): Promise<{
+interface LotteriesFromDb {
   weekly: LotteryMeta[];
   bumper: LotteryMeta[];
-}> {
+}
+
+/**
+ * Fetch all lotteries (weekly + bumper) dynamically from Supabase database.
+ * Shared through a 60 s in-memory cache; falls back to the bundled lists on failure.
+ */
+export const fetchLotteriesFromDb = async (): Promise<LotteriesFromDb> => {
   try {
+    return await getCached(CACHE_KEYS.lotteriesFromDb, SHARED_DATA_TTL_MS, loadLotteriesFromDb);
+  } catch (err: unknown) {
+    console.warn("fetchLotteriesFromDb error:", err instanceof Error ? err.message : String(err));
+    return { weekly: WEEKLY_LOTTERIES, bumper: BUMPER_LOTTERIES };
+  }
+};
+
+/** Throws on a failed lotteries query so the failure is not cached. */
+async function loadLotteriesFromDb(): Promise<LotteriesFromDb> {
     const { data, error } = await supabase
       .from("lotteries")
-      .select("*")
+      .select(LOTTERY_COLUMNS)
       .order("id", { ascending: true });
+    if (error) throw new Error(error.message);
 
-    if (!error && data && data.length > 0) {
+    if (data && data.length > 0) {
       // Query recent draw results to get real live 1st prize amounts from DB
       const { data: drawData } = await supabase
         .from("draw_results")
@@ -237,9 +281,6 @@ export async function fetchLotteriesFromDb(): Promise<{
         bumper: bumper.length > 0 ? bumper : BUMPER_LOTTERIES,
       };
     }
-  } catch (e) {
-    console.warn("fetchLotteriesFromDb error:", e);
-  }
 
   return { weekly: WEEKLY_LOTTERIES, bumper: BUMPER_LOTTERIES };
 }
@@ -273,49 +314,161 @@ export const parseDrawResultRow = (row: Record<string, any>): DrawResult => ({
  * without refetching the table.
  */
 export const upsertDrawInList = (list: DrawResult[], draw: DrawResult): DrawResult[] => {
+  // Realtime DELETE payloads (and truncated rows) carry no draw_date: never insert those.
+  if (!draw?.draw_date || !draw?.lottery_code) return list;
   const others = list.filter(
     (d) => !(d.draw_date === draw.draw_date && d.lottery_code === draw.lottery_code),
   );
-  return [...others, draw].sort((a, b) => b.draw_date.localeCompare(a.draw_date));
+  return [...others, draw].sort((a, b) => (b.draw_date ?? "").localeCompare(a.draw_date ?? ""));
 };
 
-const FIRST_PRIZE_PAGE_SIZE = 1000; // PostgREST's default max rows per request
+/** Minimal shape of a realtime postgres_changes payload (all tables). */
+export interface RealtimeRowChange {
+  eventType: "INSERT" | "UPDATE" | "DELETE";
+  table?: string;
+  new: Record<string, any> | null | undefined;
+  old?: Record<string, any> | null;
+  errors?: string[] | null;
+}
+
+/**
+ * Returns the parsed draw from an INSERT/UPDATE draw_results payload, or null for a DELETE,
+ * a truncated payload or a row without date / lottery code (these must trigger a refetch).
+ */
+export const getDrawFromRealtimeChange = (change: RealtimeRowChange): DrawResult | null => {
+  const row = change?.new;
+  if (change?.eventType === "DELETE" || !row?.draw_date || !row?.lottery_code) return null;
+  if ((change?.errors?.length ?? 0) > 0) return null;
+  return parseDrawResultRow(row);
+};
+
+const PAGE_SIZE = 1000; // PostgREST's default max rows per request
+
+type PageResult = PromiseLike<{ data: any[] | null; error: { message: string } | null }>;
+
+/** Reads every row of a query page by page so it is never cut off at PostgREST's 1000-row cap. */
+const fetchAllPages = async (
+  fetchPage: (from: number, to: number) => PageResult,
+): Promise<Record<string, any>[]> => {
+  const rows: Record<string, any>[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await fetchPage(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(error.message);
+    rows.push(...(data ?? []));
+    if (!data || data.length < PAGE_SIZE) break;
+  }
+  return rows;
+};
 
 /**
  * Every draw's 1st prize only (no prize lists), paged so it is never cut off at 1000 rows.
  * Throws on failure so callers can keep showing what they already have.
  */
 export const fetchFirstPrizeHistory = async (): Promise<DrawResult[]> => {
-  const rows: Record<string, any>[] = [];
-  for (let from = 0; ; from += FIRST_PRIZE_PAGE_SIZE) {
-    const { data, error } = await supabase
+  const rows = await fetchAllPages((from, to) =>
+    supabase
       .from("draw_results")
       .select("draw_date,lottery_code,draw_name,draw_code,first_prize")
       .order("draw_date", { ascending: false })
-      .range(from, from + FIRST_PRIZE_PAGE_SIZE - 1);
-    if (error) throw new Error(error.message);
-    rows.push(...(data ?? []));
-    if (!data || data.length < FIRST_PRIZE_PAGE_SIZE) break;
-  }
+      .order("id", { ascending: false }) // stable order so pages never overlap or skip rows
+      .range(from, to),
+  );
   return rows.map(parseDrawResultRow);
 };
 
-export async function fetchAllDraws(): Promise<DrawResult[]> {
+/**
+ * Every draw (all prize tiers), date-descending, paged past the 1000-row cap.
+ * Shared by all screens through a 60 s in-memory cache that realtime events keep up to date.
+ * Throws on failure so callers can keep what they already show.
+ */
+export const fetchAllDrawsOrThrow = async (): Promise<DrawResult[]> => {
+  const draws = await getCached(CACHE_KEYS.allDraws, SHARED_DATA_TTL_MS, async () => {
+    const rows = await fetchAllPages((from, to) =>
+      supabase
+        .from("draw_results")
+        .select(DRAW_RESULT_COLUMNS)
+        .order("draw_date", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, to),
+    );
+    return rows.map(parseDrawResultRow);
+  });
+  return [...draws]; // callers get their own array; the cached one is never mutated
+};
+
+/** Same as fetchAllDrawsOrThrow but resolves to [] on failure (legacy behaviour). */
+export const fetchAllDraws = async (): Promise<DrawResult[]> => {
+  try {
+    return await fetchAllDrawsOrThrow();
+  } catch (err: unknown) {
+    console.warn("Supabase fetchAllDraws error:", err instanceof Error ? err.message : String(err));
+    return [];
+  }
+};
+
+/** Drops the shared draw list so the next fetchAllDraws() downloads it again. */
+export const invalidateAllDrawsCache = (options?: InvalidateOptions): void =>
+  invalidateCached(CACHE_KEYS.allDraws, options);
+
+/** Drops cached lotteries / bumper lotteries / lotteries-with-jackpots. */
+export const invalidateLotteriesCache = (options?: InvalidateOptions): void =>
+  invalidateCachedByPrefix("lotteries:", options);
+
+/** Drops the cached postponed / no-draw list. */
+export const invalidatePostponedDrawsCache = (options?: InvalidateOptions): void =>
+  invalidateCached(CACHE_KEYS.postponedDraws, options);
+
+/**
+ * After a realtime gap (channel closed or reconnecting), re-reads only the draws from
+ * `sinceDate` onwards and patches them into the shared draw list, instead of dropping the
+ * whole list. Live events only ever touch the day's draws; older admin edits are covered
+ * by the 60 s TTL. Does nothing when there is no fresh cached list to patch.
+ */
+export const refreshRecentDrawsInCache = async (sinceDate: string): Promise<void> => {
+  if (!isCachedFresh(CACHE_KEYS.allDraws, SHARED_DATA_TTL_MS)) return;
   try {
     const { data, error } = await supabase
       .from("draw_results")
-      .select("*")
-      .order("draw_date", { ascending: false });
-
-    if (!error && data && data.length > 0) {
-      return data.map(parseDrawResultRow);
-    }
-  } catch (e) {
-    console.warn("Supabase fetchAll error:", e);
+      .select(DRAW_RESULT_COLUMNS)
+      .gte("draw_date", sinceDate);
+    if (error) throw new Error(error.message);
+    const recent = (data ?? []).map(parseDrawResultRow);
+    updateCached<DrawResult[]>(CACHE_KEYS.allDraws, (list) => recent.reduce(upsertDrawInList, list));
+  } catch (err: unknown) {
+    console.warn("[refreshRecentDrawsInCache] falling back to a full reload:", err instanceof Error ? err.message : String(err));
+    invalidateAllDrawsCache();
   }
+};
 
-  return [];
-}
+/**
+ * Keeps the shared caches in sync with one realtime event: a complete draw row is patched
+ * into the cached draw list (no refetch needed); anything else invalidates the affected cache.
+ */
+export const applyRealtimeChangeToCaches = (change: RealtimeRowChange): void => {
+  switch (change?.table) {
+    case "draw_results": {
+      const draw = getDrawFromRealtimeChange(change);
+      if (draw) {
+        updateCached<DrawResult[]>(CACHE_KEYS.allDraws, (list) => upsertDrawInList(list, draw));
+      } else {
+        invalidateAllDrawsCache();
+      }
+      // fetchLotteriesFromDb derives jackpots from recent draw prizes.
+      invalidateCached(CACHE_KEYS.lotteriesFromDb);
+      break;
+    }
+    case "lotteries":
+      invalidateLotteriesCache();
+      break;
+    case "postponed_draws":
+      invalidatePostponedDrawsCache();
+      break;
+    default:
+      invalidateAllDrawsCache();
+      invalidateLotteriesCache();
+      invalidatePostponedDrawsCache();
+  }
+};
 
 /**
  * Legacy stub - returns empty array since disk caching is disabled
@@ -331,7 +484,7 @@ export async function fetchLotteryHistory(code: string): Promise<DrawResult[]> {
   try {
     const { data, error } = await supabase
       .from("draw_results")
-      .select("*")
+      .select(DRAW_RESULT_COLUMNS)
       .eq("lottery_code", code.toUpperCase())
       .order("draw_date", { ascending: false });
 
@@ -383,7 +536,7 @@ export async function fetchDrawByDate(
   try {
     const { data, error } = await supabase
       .from("draw_results")
-      .select("*")
+      .select(DRAW_RESULT_COLUMNS)
       .eq("lottery_code", code.toUpperCase())
       .eq("draw_date", date)
       .limit(1);
@@ -434,7 +587,7 @@ export async function fetchDrawResultByAnyDate(
   try {
     const { data, error } = await supabase
       .from("draw_results")
-      .select("*")
+      .select(DRAW_RESULT_COLUMNS)
       .eq("draw_date", date)
       .limit(1);
 
@@ -709,12 +862,16 @@ export function getSearchFeedbackMessage(
  */
 export async function fetchLotteries(): Promise<any[]> {
   try {
-    const { data, error } = await supabase
-      .from("lotteries")
-      .select("*")
-      .order("id", { ascending: true });
-    if (!error && data && data.length > 0) {
-      return data.map((d: any) => ({
+    const rows = await getCached(CACHE_KEYS.lotteries, SHARED_DATA_TTL_MS, async () => {
+      const { data, error } = await supabase
+        .from("lotteries")
+        .select(LOTTERY_COLUMNS)
+        .order("id", { ascending: true });
+      if (error) throw new Error(error.message);
+      return data ?? [];
+    });
+    if (rows.length > 0) {
+      return rows.map((d: any) => ({
         day: d.day,
         name: d.name,
         nameMl: d.name_ml || d.name,
@@ -725,25 +882,37 @@ export async function fetchLotteries(): Promise<any[]> {
         draw_season: d.draw_season,
       }));
     }
-  } catch (e) {
-    console.warn("Supabase fetchLotteries error:", e);
+  } catch (err: unknown) {
+    console.warn("Supabase fetchLotteries error:", err instanceof Error ? err.message : String(err));
   }
   return [];
 }
+
+// Last bumper list successfully read from the database (outlives the 60 s cache), so
+// synchronous code (e.g. the live-window check) can tell whether today is a bumper day.
+let lastKnownBumperLotteries: LotteryMeta[] = BUMPER_LOTTERIES;
+
+/** True when the latest known bumper calendar has a draw on `dateIST` (YYYY-MM-DD). */
+export const isKnownBumperDrawDate = (dateIST: string): boolean =>
+  lastKnownBumperLotteries.some((b) => b.draw_date?.trim() === dateIST);
 
 /**
  * Fetch Bumper lotteries from Supabase
  */
 export async function fetchBumperLotteries(): Promise<LotteryMeta[]> {
   try {
-    const { data, error } = await supabase
-      .from("lotteries")
-      .select("*")
-      .eq("is_bumper", true)
-      .order("id", { ascending: true });
+    const rows = await getCached(CACHE_KEYS.bumperLotteries, SHARED_DATA_TTL_MS, async () => {
+      const { data, error } = await supabase
+        .from("lotteries")
+        .select(LOTTERY_COLUMNS)
+        .eq("is_bumper", true)
+        .order("id", { ascending: true });
+      if (error) throw new Error(error.message);
+      return data ?? [];
+    });
 
-    if (!error && data && data.length > 0) {
-      return data.map((d: any) => ({
+    if (rows.length > 0) {
+      const bumpers = rows.map((d: any) => ({
         day: d.day,
         name: d.name,
         nameMl: d.name_ml || d.name,
@@ -755,9 +924,11 @@ export async function fetchBumperLotteries(): Promise<LotteryMeta[]> {
         draw_date: d.draw_date,
         draw_season: d.draw_season,
       }));
+      lastKnownBumperLotteries = bumpers;
+      return bumpers;
     }
-  } catch (e) {
-    console.warn("Supabase fetchBumperLotteries error:", e);
+  } catch (err: unknown) {
+    console.warn("Supabase fetchBumperLotteries error:", err instanceof Error ? err.message : String(err));
   }
   return BUMPER_LOTTERIES;
 }
@@ -773,27 +944,25 @@ export interface PostponedDraw {
 }
 
 /**
- * Fetch list of postponed/no-draw dates from Supabase
+ * Fetch list of postponed/no-draw dates from Supabase (newest first), optionally for one date.
+ * The table is tiny, so the whole list is read once and shared through a 60 s in-memory cache;
+ * per-date lookups filter it locally instead of issuing one query per date.
  */
 export async function fetchPostponedDraws(
   date?: string,
 ): Promise<PostponedDraw[]> {
   try {
-    let query = supabase
-      .from("postponed_draws")
-      .select("*")
-      .order("draw_date", { ascending: false });
-
-    if (date) {
-      query = query.eq("draw_date", date);
-    }
-
-    const { data, error } = await query;
-    if (!error && data) {
-      return data as PostponedDraw[];
-    }
-  } catch (e) {
-    console.warn("fetchPostponedDraws note:", e);
+    const all = await getCached(CACHE_KEYS.postponedDraws, SHARED_DATA_TTL_MS, async () => {
+      const { data, error } = await supabase
+        .from("postponed_draws")
+        .select(POSTPONED_DRAW_COLUMNS)
+        .order("draw_date", { ascending: false });
+      if (error) throw new Error(error.message);
+      return (data ?? []) as PostponedDraw[];
+    });
+    return date ? all.filter((p) => p.draw_date === date) : [...all];
+  } catch (err: unknown) {
+    console.warn("fetchPostponedDraws note:", err instanceof Error ? err.message : String(err));
   }
   return [];
 }
@@ -1412,7 +1581,8 @@ export async function getCachedAiPatternPrediction(
   try {
     const { data, error } = await supabase
       .from("ai_pattern_predictions")
-      .select("*")
+      // Only what the app reads (latest_draw_date is unused).
+      .select("lottery_code, lottery_name, draws_count, analysis, updated_at")
       .eq("lottery_code", code)
       .maybeSingle();
 

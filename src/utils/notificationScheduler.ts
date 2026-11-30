@@ -1048,14 +1048,60 @@ export async function syncBumper2pmDrawNotification(
  * and 2:00 PM sharp (bumper) even when the app is completely closed.
  * Handles the Kerala rule: on days with an active Bumper Draw, the weekly 3:00 PM draw is skipped.
  */
-export async function syncAllDrawNotifications(): Promise<void> {
+const LAST_DRAW_SYNC_KEY = "draw_notifications_last_sync_v1";
+const DRAW_SYNC_MIN_INTERVAL_MS = 30 * 60 * 1000;
+let drawSyncInFlight: Promise<void> | null = null;
+
+const readLastDrawSyncAt = async (): Promise<number> => {
+  try {
+    const raw = await AsyncStorage.getItem(LAST_DRAW_SYNC_KEY);
+    const parsed = Number(raw ?? 0);
+    return Number.isFinite(parsed) ? parsed : 0;
+  } catch (err: unknown) {
+    console.warn("[syncAllDrawNotifications] Could not read last sync time:", err instanceof Error ? err.message : String(err));
+    return 0;
+  }
+};
+
+/**
+ * Schedules draw alarms for the next days. Runs at most once per 30 minutes (last successful
+ * run persisted in AsyncStorage) because app foreground and Home refreshes call it constantly;
+ * pass { force: true } after a user changes notification settings. Concurrent calls share one run.
+ */
+export async function syncAllDrawNotifications({ force = false }: { force?: boolean } = {}): Promise<void> {
+  if (drawSyncInFlight) {
+    // A throttled run may be in flight; a forced call must still run afterwards.
+    return force ? drawSyncInFlight.then(() => syncAllDrawNotifications({ force: true })) : drawSyncInFlight;
+  }
+  const run = async (): Promise<void> => {
+    if (!force) {
+      const lastRunAt = await readLastDrawSyncAt();
+      if (Date.now() - lastRunAt < DRAW_SYNC_MIN_INTERVAL_MS) return;
+    }
+    const succeeded = await runDrawNotificationSync();
+    if (!succeeded) return;
+    try {
+      await AsyncStorage.setItem(LAST_DRAW_SYNC_KEY, String(Date.now()));
+    } catch (err: unknown) {
+      console.warn("[syncAllDrawNotifications] Could not store last sync time:", err instanceof Error ? err.message : String(err));
+    }
+  };
+  drawSyncInFlight = run().finally(() => {
+    drawSyncInFlight = null;
+  });
+  return drawSyncInFlight;
+}
+
+/** Returns true when the alarms were (re)scheduled, false when it could not run (no permission / error). */
+const runDrawNotificationSync = async (): Promise<boolean> => {
   try {
     await ensureNotificationChannels();
 
     // Fetch postponement and bumper database state concurrently for consistency
+    // (both resolve to a fallback list instead of throwing).
     const [postponedList, bumpersList] = await Promise.all([
-      fetchPostponedDraws().catch(() => []),
-      fetchBumperLotteries().catch(() => []),
+      fetchPostponedDraws(),
+      fetchBumperLotteries(),
     ]);
 
     const adminBumperDates = new Set(
@@ -1068,8 +1114,12 @@ export async function syncAllDrawNotifications(): Promise<void> {
       syncDaily3pmDrawNotification(postponedList, adminBumperDates),
       syncBumper2pmDrawNotification(postponedList, bumpersList),
     ]);
-  } catch (err) {
-    console.warn("syncAllDrawNotifications error:", err);
+    // Without permission nothing was scheduled; don't throttle, so the next call retries.
+    const { granted } = await getNotificationPermissionStatus();
+    return granted;
+  } catch (err: unknown) {
+    console.warn("syncAllDrawNotifications error:", err instanceof Error ? err.message : String(err));
+    return false;
   }
-}
+};
 

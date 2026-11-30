@@ -38,9 +38,11 @@ import {
   cancelReminderNotification,
   getNotificationPermissionStatus,
   openNotificationSettings,
+  createISTDateObj,
 } from "../utils/notificationScheduler";
 import { fetchLotteries, formatTicketSearchInput } from "../api/lotteryApi";
-import { ALL_LOTTERIES, WEEKLY_LOTTERIES, BUMPER_LOTTERIES, LotteryMeta, getDayTranslated, getLotteryTranslatedName } from "../constants/lotteries";
+import { ALL_LOTTERIES, WEEKLY_LOTTERIES, BUMPER_LOTTERIES, LotteryMeta, getDayTranslated, getLotteryTranslatedName, getISTTime } from "../constants/lotteries";
+import { getSafeTodayISTDate } from "../utils/formatters";
 import { useLanguage } from "../context/LanguageContext";
 
 interface LotteryOption {
@@ -66,6 +68,19 @@ function convertTo24h(timeStr: string): string {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
+const DAY_MS = 24 * 3600 * 1000;
+const IST_OFFSET_MS = 5.5 * 3600 * 1000;
+
+/**
+ * The IST calendar day `addDays` after `istDateStr` (YYYY-MM-DD), as a device-local Date at
+ * midnight: the picker and formatDate read local year/month/day, so they show that IST day.
+ */
+const getISTPickerDate = (istDateStr: string, addDays: number = 0): Date => {
+  // Noon IST keeps the arithmetic clear of any day boundary.
+  const ist = new Date(createISTDateObj(istDateStr, 12, 0, 0).getTime() + addDays * DAY_MS + IST_OFFSET_MS);
+  return new Date(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate());
+};
+
 function getNextDrawDateForLottery(lotteryDay: string): Date {
   const dayMap: Record<string, number> = {
     Sunday: 0,
@@ -77,21 +92,17 @@ function getNextDrawDateForLottery(lotteryDay: string): Date {
     Saturday: 6,
   };
   const targetDay = dayMap[lotteryDay];
-  const now = new Date();
+  const todayIST = getSafeTodayISTDate();
   if (targetDay === undefined) {
-    const tomorrow = new Date(now);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return tomorrow;
+    return getISTPickerDate(todayIST, 1);
   }
-  const currentDay = now.getDay();
+  // Weekday and "draw already over" are judged in IST, whatever the device timezone is.
+  const currentDay = getISTPickerDate(todayIST).getDay();
   let daysToAdd = (targetDay - currentDay + 7) % 7;
-  const istHours = now.getUTCHours() + 5.5;
-  if (daysToAdd === 0 && istHours >= 15) {
+  if (daysToAdd === 0 && getISTTime().hours >= 15) {
     daysToAdd = 7;
   }
-  const result = new Date(now);
-  result.setDate(result.getDate() + daysToAdd);
-  return result;
+  return getISTPickerDate(todayIST, daysToAdd);
 }
 
 const MONTH_NAMES_EN = [
@@ -132,11 +143,7 @@ export default function AddReminderModal({
   const [ticketError, setTicketError] = useState<string | null>(null);
   const [lotteryError, setLotteryError] = useState<string | null>(null);
 
-  const [drawDate, setDrawDate] = useState<Date>(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    return d;
-  });
+  const [drawDate, setDrawDate] = useState<Date>(() => getISTPickerDate(getSafeTodayISTDate(), 1));
 
   // Date picker calendar matrix state
   const [calYear, setCalYear] = useState(drawDate.getFullYear());

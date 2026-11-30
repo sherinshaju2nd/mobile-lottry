@@ -159,7 +159,7 @@ export default function PlaySmartScreen({ navigation, route }: any) {
           text: isMl ? "ഇടവേള തുടങ്ങുക" : "Start break",
           onPress: safely(async () => {
             setSettings(await savePlaySettings({ breakUntil: until }));
-            await syncAllDrawNotifications();
+            await syncAllDrawNotifications({ force: true });
           }),
         },
       ],
@@ -179,7 +179,7 @@ export default function PlaySmartScreen({ navigation, route }: any) {
           style: "destructive",
           onPress: safely(async () => {
             setSettings(await savePlaySettings({ breakUntil: null }));
-            await syncAllDrawNotifications();
+            await syncAllDrawNotifications({ force: true });
           }),
         },
       ],
@@ -223,7 +223,7 @@ export default function PlaySmartScreen({ navigation, route }: any) {
             await clearPlaySmartData();
             setAnswers([null, null]);
             await reload();
-            await syncAllDrawNotifications();
+            await syncAllDrawNotifications({ force: true });
           }),
         },
       ],
